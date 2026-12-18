@@ -1,125 +1,216 @@
+"""FMCW echo-profile front end (GazeTrak Sec 3.1).
+
+Pipeline for every microphone and every speaker band:
+
+    raw audio -> Butterworth band-pass -> 600-sample frames
+              -> cross-correlation with the transmitted chirp  (echo profile)
+              -> align on the direct-path peak, keep the centre 70 pixels
+              -> scale
+
+The same code runs offline (training) and in real time (live inference), so
+the model always sees identical features. The band-pass filter is causal and
+keeps its state across calls, which makes feeding a whole recording at once
+give the same result as feeding it block by block.
+"""
+
+from typing import List, Optional
+
 import numpy as np
 import scipy.signal
-from collections import deque
+
+from config import FeatureConfig
 
 
-class GazeTrakProcessor:
-    def __init__(
-        self,
-        fs=50000,
-        chirp_len=600,
-        f_start=18000,
-        f_end=21000,
-        buffer_size=26,
-        band_low=18000,
-        band_high=21000,
-        roi_len=100,
-        center_crop_len=70,
-    ):
-        """
-        初始化 GazeTrak 处理器
-        
-        参数:
-            fs (int): 采样率 (默认 50kHz)
-            chirp_len (int): 单帧样本数 (默认 600)
-            f_start (int): 起始频率 (Hz)
-            f_end (int): 截止频率 (Hz)
-            buffer_size (int): 2D 矩阵的时间维度大小 (堆叠的历史帧数)
-        """
-        self.fs = fs
-        self.chirp_len = chirp_len
-        self.f_start = f_start
-        self.f_end = f_end
-        self.band_low = band_low
-        self.band_high = band_high
-        self.roi_len = roi_len
-        self.center_crop_len = center_crop_len
-        self.buffer_size = buffer_size
-        
-        # 1. 生成 FMCW 参考信号 (Chirp)
-        t = np.linspace(0, self.chirp_len / self.fs, self.chirp_len, endpoint=False)
-        self.ref_chirp = scipy.signal.chirp(t, f0=self.f_start, f1=self.f_end, t1=t[-1], method='linear')
-        
-        # 2. 设计 4 阶巴特沃斯带通滤波器
-        nyquist = 0.5 * self.fs
-        low = self.band_low / nyquist
-        high = min(self.band_high, nyquist - 1) / nyquist
-        self.b, self.a = scipy.signal.butter(4, [low, high], btype='band')
-        
-        # 初始化回声图缓冲区 (用于生成 2D 矩阵)
-        self.echo_buffer = deque(maxlen=self.buffer_size)
+def make_chirp(f_start: float, f_end: float, fs: int, n: int) -> np.ndarray:
+    """One linear FMCW chirp of n samples sweeping f_start -> f_end."""
+    t = np.arange(n) / fs
+    return scipy.signal.chirp(t, f0=f_start, t1=n / fs, f1=f_end, method="linear")
 
-    def process_frame(self, raw_audio_frame):
-        """
-        处理单帧音频数据
-        
-        参数:
-            raw_audio_frame (np.array): 长度为 600 的原始音频数据
-            
-        返回:
-            np.array: 处理后的 2D 矩阵 (buffer_size x 70), 如果缓冲区未满则返回 None
-        """
-        if len(raw_audio_frame) != self.chirp_len:
-            raise ValueError(f"输入数据长度必须为 {self.chirp_len}，当前为 {len(raw_audio_frame)}")
 
-        # A. 带通滤波 (去除环境噪音)
-        filtered_signal = scipy.signal.filtfilt(self.b, self.a, raw_audio_frame)
+def make_tx_frame(cfg: FeatureConfig) -> np.ndarray:
+    """One period of the transmitted signal, shape (frame_len, n_speakers).
 
-        # B. 互相关 (Cross-correlation) 生成回声轮廓
-        # 使用 'valid' 模式通常用于滤波，但在匹配滤波中，我们通常想要完整的卷积
-        # 这里使用 'full' 模式，然后取正滞后部分
-        correlation = scipy.signal.correlate(filtered_signal, self.ref_chirp, mode='full')
-        
-        # 提取回声轮廓 (只取正相关的部分，即回声滞后部分)
-        # correlation 长度为 2 * M - 1. 中心点在 M-1.
-        # 我们对滞后感兴趣，对应索引 [M-1:]
-        lags = correlation[self.chirp_len - 1:]
-        
-        # 取包络 (Envelope) - 使用希尔伯特变换的模
-        analytic_signal = scipy.signal.hilbert(lags)
-        echo_profile = np.abs(analytic_signal)
+    Column 0 drives speaker S1 (18-21 kHz), column 1 drives S2 (21.5-24.5 kHz).
+    The speakers repeat this period back to back (Fig. 2a).
+    """
+    return np.stack(
+        [make_chirp(f0, f1, cfg.fs, cfg.frame_len) for f0, f1 in cfg.bands], axis=1
+    ).astype(np.float32)
 
-        # C. 数据裁剪：先取 ROI，再从 ROI 中取中心 70 点
-        roi_profile = echo_profile[:self.roi_len]
-        if len(roi_profile) < self.center_crop_len:
-            raise ValueError(
-                f"ROI length {len(roi_profile)} is smaller than center crop {self.center_crop_len}."
+
+class EchoProfileExtractor:
+    """Turns streaming microphone audio into full 600-pixel echo profiles.
+
+    Output channel order is microphone-major: channel = mic * n_bands + band,
+    so channels 0 and 1 are M1 with S1 and M1 with S2, and so on.
+    """
+
+    def __init__(self, cfg: FeatureConfig):
+        if cfg.profile not in ("raw", "envelope"):
+            raise ValueError(f"Unknown profile type '{cfg.profile}'.")
+        self.cfg = cfg
+        nyquist = cfg.fs / 2.0
+        self._sos = []
+        for f0, f1 in cfg.bands:
+            if not 0 < f0 < f1 < nyquist:
+                raise ValueError(f"Band {f0}-{f1} Hz does not fit below Nyquist ({nyquist} Hz).")
+            self._sos.append(
+                scipy.signal.butter(
+                    cfg.filter_order, [f0, f1], btype="bandpass", fs=cfg.fs, output="sos"
+                )
             )
-        crop_start = (len(roi_profile) - self.center_crop_len) // 2
-        cropped_profile = roi_profile[crop_start : crop_start + self.center_crop_len]
+        self._zi = [np.zeros((sos.shape[0], 2, cfg.n_mics)) for sos in self._sos]
+        self._pending = np.zeros((0, cfg.n_channels))
 
-        # 更新缓冲区
-        self.echo_buffer.append(cropped_profile)
+        # Circular cross-correlation with the chirp, done in the frequency domain.
+        # Because the speakers repeat the chirp every frame, any 600-sample
+        # window holds one full period, so circular correlation is exact.
+        tx = make_tx_frame(cfg).astype(np.float64)
+        tx_conj = np.conj(np.fft.rfft(tx, axis=0)).T  # (n_bands, n_freqs)
+        self._tx_conj = np.tile(tx_conj, (cfg.n_mics, 1))  # (n_channels, n_freqs)
 
-        # 检查缓冲区是否已满
-        if len(self.echo_buffer) < self.buffer_size:
-            return None
+    def process(self, block: np.ndarray) -> np.ndarray:
+        """Feed audio of shape (n_samples, n_mics).
 
-        # D. 生成 2D 矩阵并标准化
-        # 堆叠成 (Time, Range) -> (26, 70)
-        matrix_2d = np.array(self.echo_buffer)
-        
-        # 标准化 (Min-Max Normalization to 0-1 range)
-        # 针对整个矩阵进行归一化，保留相对幅度差异
-        min_val = np.min(matrix_2d)
-        max_val = np.max(matrix_2d)
-        
-        if max_val - min_val > 1e-6:
-            normalized_matrix = (matrix_2d - min_val) / (max_val - min_val)
-        else:
-            normalized_matrix = np.zeros_like(matrix_2d)
-            
-        return normalized_matrix
+        Returns the echo profiles of every frame completed by this block,
+        shape (n_frames, n_channels, frame_len), float32.
+        """
+        cfg = self.cfg
+        block = np.asarray(block, dtype=np.float64)
+        if block.ndim != 2 or block.shape[1] != cfg.n_mics:
+            raise ValueError(f"Expected audio of shape (n, {cfg.n_mics}), got {block.shape}.")
+
+        n_bands = len(cfg.bands)
+        filtered = np.empty((block.shape[0], cfg.n_mics, n_bands))
+        for b, sos in enumerate(self._sos):
+            filtered[:, :, b], self._zi[b] = scipy.signal.sosfilt(sos, block, axis=0, zi=self._zi[b])
+
+        pending = np.concatenate([self._pending, filtered.reshape(block.shape[0], -1)], axis=0)
+        n_frames = pending.shape[0] // cfg.frame_len
+        self._pending = pending[n_frames * cfg.frame_len :]
+        if n_frames == 0:
+            return np.zeros((0, cfg.n_channels, cfg.frame_len), dtype=np.float32)
+
+        frames = pending[: n_frames * cfg.frame_len].reshape(n_frames, cfg.frame_len, cfg.n_channels)
+        frames = frames.transpose(0, 2, 1)  # (n_frames, n_channels, frame_len)
+        spectrum = np.fft.rfft(frames, axis=-1) * self._tx_conj[None]
+        profiles = np.fft.irfft(spectrum, n=cfg.frame_len, axis=-1)
+        if cfg.profile == "envelope":
+            profiles = np.abs(scipy.signal.hilbert(profiles, axis=-1))
+        return profiles.astype(np.float32)
+
+
+class ProfileNormalizer:
+    """Aligns each channel on its direct path, crops the centre, and scales.
+
+    The time offset between playback and capture is unknown, so the lag of the
+    direct speaker-to-microphone path differs per channel. Fig. 2c of the paper
+    puts that path at distance 0 in the middle of the profile; here it is found
+    as the strongest lag over the first frames and rolled to the centre. The
+    centre 70 pixels around it are kept (Sec 3.2.2). Each channel is then
+    divided by its own standard deviation over those same frames.
+    """
+
+    def __init__(self, cfg: FeatureConfig):
+        self.cfg = cfg
+        self.peak: Optional[np.ndarray] = None  # (n_channels,)
+        self.scale: Optional[np.ndarray] = None  # (n_channels,)
+
+    @property
+    def fitted(self) -> bool:
+        return self.peak is not None
+
+    def _crop(self, profiles: np.ndarray) -> np.ndarray:
+        n = self.cfg.frame_len
+        half = self.cfg.center_crop // 2
+        lags = np.arange(-half, self.cfg.center_crop - half)
+        idx = (self.peak[:, None] + lags[None, :]) % n  # (n_channels, center_crop)
+        channels = np.arange(profiles.shape[1])[:, None]
+        return profiles[:, channels, idx]
+
+    def fit(self, profiles: np.ndarray) -> None:
+        if profiles.shape[0] == 0:
+            raise ValueError("Need at least one frame to fit the normaliser.")
+        self.peak = np.abs(profiles).mean(axis=0).argmax(axis=-1)
+        cropped = self._crop(profiles)
+        self.scale = cropped.std(axis=(0, 2)) + 1e-12
+
+    def transform(self, profiles: np.ndarray) -> np.ndarray:
+        if not self.fitted:
+            raise RuntimeError("ProfileNormalizer.fit must be called first.")
+        out = self._crop(profiles) / self.scale[None, :, None]
+        return out.astype(np.float32)
+
+
+class StreamingFrontend:
+    """Audio in, model-ready echo-profile frames out, offline or in real time.
+
+    The first `cfg.ref_frames` frames are held back until the normaliser is
+    fitted on them, then released, so live use and offline use give the same
+    numbers for the same audio.
+    """
+
+    def __init__(self, cfg: FeatureConfig):
+        self.cfg = cfg
+        self.extractor = EchoProfileExtractor(cfg)
+        self.normalizer = ProfileNormalizer(cfg)
+        self._warmup: List[np.ndarray] = []
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        """Returns frames of shape (n, n_channels, center_crop)."""
+        profiles = self.extractor.process(block)
+        if self.normalizer.fitted:
+            return self.normalizer.transform(profiles)
+        self._warmup.append(profiles)
+        buffered = np.concatenate(self._warmup, axis=0)
+        if buffered.shape[0] < self.cfg.ref_frames:
+            return self._empty()
+        self._warmup = []
+        self.normalizer.fit(buffered[: self.cfg.ref_frames])
+        return self.normalizer.transform(buffered)
+
+    def flush(self) -> np.ndarray:
+        """Release held-back frames when the recording is shorter than the warm-up."""
+        if self.normalizer.fitted or not self._warmup:
+            return self._empty()
+        buffered = np.concatenate(self._warmup, axis=0)
+        self._warmup = []
+        if buffered.shape[0] == 0:
+            return self._empty()
+        self.normalizer.fit(buffered)
+        return self.normalizer.transform(buffered)
+
+    def _empty(self) -> np.ndarray:
+        return np.zeros((0, self.cfg.n_channels, self.cfg.center_crop), dtype=np.float32)
+
+
+def crop_window(window: np.ndarray, cfg: FeatureConfig, offset: Optional[int] = None) -> np.ndarray:
+    """(window_frames, n_channels, center_crop) -> model input (n_channels, window_frames, input_width).
+
+    `offset` picks which 60 of the 70 pixels to keep. None means the centre
+    crop, used for testing and live tracking; training passes a random offset.
+    """
+    if offset is None:
+        offset = (cfg.center_crop - cfg.input_width) // 2
+    x = window[:, :, offset : offset + cfg.input_width]
+    return np.ascontiguousarray(x.transpose(1, 0, 2), dtype=np.float32)
+
 
 if __name__ == "__main__":
-    # 简单测试代码
-    processor = GazeTrakProcessor()
-    
-    # 模拟输入数据 (静音 + 随机噪声)
-    dummy_input = np.random.normal(0, 0.1, 600) 
-    
-    # 填充缓冲区
-    for i in range(25):
-        result = processor.process_frame(dummy_input)
-        if result is not None:
-            print(f"Frame {i}: Generated 2D matrix shape: {result.shape}")
+    # Quick self-check with a simulated direct path and one echo per channel.
+    cfg = FeatureConfig()
+    tx = make_tx_frame(cfg)
+    n_frames = 200
+    rng = np.random.default_rng(0)
+    audio = np.zeros((n_frames * cfg.frame_len, cfg.n_mics))
+    tiled = np.tile(tx, (n_frames, 1))
+    for m in range(cfg.n_mics):
+        for b in range(len(cfg.bands)):
+            audio[:, m] += np.roll(tiled[:, b], 40 + 5 * m) + 0.3 * np.roll(tiled[:, b], 52 + 5 * m)
+    audio += rng.normal(0, 0.05, audio.shape)
+
+    frontend = StreamingFrontend(cfg)
+    out = np.concatenate([frontend.process(audio[i : i + 1024]) for i in range(0, len(audio), 1024)])
+    print(f"{out.shape[0]} frames of shape {out.shape[1:]} (channels, pixels)")
+    print(f"pixel size: {cfg.cm_per_pixel:.3f} cm, centre crop covers {cfg.center_crop * cfg.cm_per_pixel:.1f} cm")
+    print("direct-path lag per channel:", frontend.normalizer.peak)

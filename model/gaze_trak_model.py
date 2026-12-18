@@ -1,103 +1,93 @@
+"""GazeTrak gaze regressor (Sec 3.2.2).
+
+ResNet-18 encoder over the 16-channel echo-profile image (26 frames x 60
+pixels), followed by a fully connected decoder that outputs the gaze point
+(x, y), normalised to the screen size (0..1).
+"""
+
 import torch
 import torch.nn as nn
 import torchvision.models as models
 
+
 class GazeTrakModel(nn.Module):
-    def __init__(self, in_channels=16, output_dim=2, pretrained=True):
+    def __init__(self, in_channels: int = 16, output_dim: int = 2, pretrained: bool = False, hidden_dim: int = 256):
         """
-        GazeTrak Neural Network Model based on ResNet-18.
-        
         Args:
-            in_channels (int): Number of input channels (default: 16).
-            output_dim (int): Number of output regression targets (default: 2, for x and y).
-            pretrained (bool): Whether to load ImageNet pre-trained weights for the backbone.
+            in_channels: echo-profile channels, 8 microphones x 2 speakers = 16.
+            output_dim: 2 for (x, y).
+            pretrained: start the encoder from ImageNet weights (not used in the paper).
+            hidden_dim: width of the hidden decoder layer.
         """
-        super(GazeTrakModel, self).__init__()
-        
-        # 1. Load ResNet-18 backbone
-        # Using weights='DEFAULT' loads the best available weights (IMAGENET1K_V1)
+        super().__init__()
         weights = models.ResNet18_Weights.DEFAULT if pretrained else None
-        self.backbone = models.resnet18(weights=weights)
-        
-        # 2. Modify first layer to accept 'in_channels' (e.g., 8)
-        # Original: Conv2d(3, 64, kernel_size=7, stride=2, padding=3, bias=False)
-        original_conv1 = self.backbone.conv1
-        self.backbone.conv1 = nn.Conv2d(
-            in_channels, 
-            original_conv1.out_channels, 
-            kernel_size=original_conv1.kernel_size, 
-            stride=original_conv1.stride, 
-            padding=original_conv1.padding, 
-            bias=original_conv1.bias
+        encoder = models.resnet18(weights=weights)
+
+        # The first layer takes 16 echo-profile channels instead of 3 colour
+        # channels. Echo profiles look nothing like photos, so it starts from a
+        # fresh initialisation even when the rest is pretrained.
+        old = encoder.conv1
+        encoder.conv1 = nn.Conv2d(
+            in_channels, old.out_channels, kernel_size=old.kernel_size,
+            stride=old.stride, padding=old.padding, bias=False,
         )
-        
-        # Initialize the new layer weights using Kaiming He initialization
-        # Because acoustic echo maps are statistically different from RGB images, 
-        # random initialization is preferred over copying/averaging RGB weights.
-        nn.init.kaiming_normal_(self.backbone.conv1.weight, mode='fan_out', nonlinearity='relu')
-        
-        # 3. Modify the Fully Connected (FC) head for regression (2 outputs: x, y)
-        # Original fc layer: Linear(in_features=512, out_features=1000)
-        in_features = self.backbone.fc.in_features
-        self.backbone.fc = nn.Linear(in_features, output_dim)
+        nn.init.kaiming_normal_(encoder.conv1.weight, mode="fan_out", nonlinearity="relu")
 
-    def forward(self, x):
-        """
-        Forward pass.
-        Input x: (Batch, 8, Height, Width) - Stacked Echo Profiles
-        Output: (Batch, 2) - Normalized (x, y) coordinates
-        """
-        return self.backbone(x)
+        feature_dim = encoder.fc.in_features  # 512
+        encoder.fc = nn.Identity()
+        self.encoder = encoder
+        self.decoder = nn.Sequential(
+            nn.Linear(feature_dim, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, output_dim),
+        )
 
-def finetune(model, dataloader, epochs=5, learning_rate=1e-2, device='cpu'):
-    """
-    Fine-tunes the model on a small dataset (e.g., 15s of user calibration data).
-    Uses MSELoss to match the paper training objective.
-    
-    Strategy: 
-    - Freeze the intermediate layers of the backbone to preserve pre-trained features.
-    - Train ONLY the input layer (adapter) and the output head (regressor).
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x: (batch, 16, 26, 60) -> (batch, 2) normalised gaze (x, y)."""
+        return self.decoder(self.encoder(x))
+
+
+def finetune(model, dataloader, epochs=3, learning_rate=1e-3, device="cpu", trainable="io"):
+    """Fine-tune on the 15 s calibration recorded before a session (Sec 6.1).
+
+    The paper gives no details for this step. The calibration shows only five
+    points, so fine-tuning everything at a high learning rate pulls every
+    prediction toward them. Defaults: only the first convolution (adapts to
+    the remounted echo pattern) and the decoder are trained, at 10x below the
+    training learning rate, with BatchNorm statistics frozen.
+    trainable="all" updates every layer instead.
     """
     model = model.to(device)
     criterion = nn.MSELoss()
-    
-    # Freeze all parameters first
-    for param in model.parameters():
-        param.requires_grad = False
-        
-    # Unfreeze:
-    # 1. Input Conv Layer (to adapt to acoustic data distribution)
-    for param in model.backbone.conv1.parameters():
-        param.requires_grad = True
-        
-    # 2. Output Step (to adapt to user-specific geometry/calibration)
-    for param in model.backbone.fc.parameters():
-        param.requires_grad = True
-        
-    # Setup Optimizer only for the unfrozen parameters
-    optimizer = torch.optim.Adam(
-        filter(lambda p: p.requires_grad, model.parameters()), 
-        lr=learning_rate
-    )
-    
-    print("Starting Fine-tuning (Frozen Backbone)...")
+
+    for p in model.parameters():
+        p.requires_grad = trainable == "all"
+    if trainable == "io":
+        for module in (model.encoder.conv1, model.decoder):
+            for p in module.parameters():
+                p.requires_grad = True
+    elif trainable != "all":
+        raise ValueError("trainable must be 'all' or 'io'.")
+
+    optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=learning_rate)
     model.train()
-    
+    for m in model.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.eval()
+
     for epoch in range(epochs):
-        train_loss = 0.0
+        total, count = 0.0, 0
         for inputs, targets in dataloader:
             inputs, targets = inputs.to(device), targets.to(device)
-            
             optimizer.zero_grad()
-            outputs = model(inputs)
-            loss = criterion(outputs, targets)
+            loss = criterion(model(inputs), targets)
             loss.backward()
             optimizer.step()
-            
-            train_loss += loss.item()
-            
-        avg_loss = train_loss / len(dataloader)
-        print(f"Epoch {epoch+1}/{epochs}, Loss: {avg_loss:.6f}")
+            total += loss.item() * inputs.size(0)
+            count += inputs.size(0)
+        print(f"    calibration epoch {epoch + 1}/{epochs}: loss {total / max(count, 1):.5f}")
 
-    print("Fine-tuning complete.")
+    for p in model.parameters():
+        p.requires_grad = True
+    model.eval()
     return model

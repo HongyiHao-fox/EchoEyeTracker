@@ -1,233 +1,191 @@
-import pygame
-import sounddevice as sd
-import numpy as np
-import h5py
-import time
-import queue
+"""Data collection following the GazeTrak user study (Sec 5).
+
+The speakers play the FMCW chirps the whole time. Each session:
+  1. press SPACE (glasses on, sitting ~60 cm from the screen),
+  2. 15 s calibration: the red dot visits the four corners and the centre,
+  3. 100 targets, one random point in each cell of a 10 x 10 grid, each held
+     for 0.5-3.5 s; follow the dot with your eyes,
+  4. the session is saved, then take the glasses off, put them on the table,
+     put them back on, and press SPACE for the next one.
+
+Usage:
+    python -m data_acquisition.recorder --participant P01 \
+        --screen-width-cm 34.5 --screen-height-cm 19.4 --eye-distance-cm 60
+Press ESC to quit; an unfinished session is discarded.
+"""
+
+import argparse
+import glob
 import os
-from typing import List
+import re
+from typing import List, Optional
 
-# Configuration
-SCREEN_WIDTH = 800
-SCREEN_HEIGHT = 600
-BG_COLOR = (0, 0, 0)
-DOT_COLOR = (255, 0, 0)
+import numpy as np
+import pygame
+
+from config import (
+    DEFAULT_EYE_DISTANCE_CM,
+    DEFAULT_SCREEN_HEIGHT_CM,
+    DEFAULT_SCREEN_WIDTH_CM,
+    SESSIONS_PER_PARTICIPANT,
+    FeatureConfig,
+)
+from data_acquisition.audio_io import DuplexAudio, parse_device
+from data_acquisition.session_io import save_session
+from data_acquisition.stimulus import StimulusSchedule
+
+BG_COLOR = (255, 255, 255)  # Sec 5: red dot on a white screen
+DOT_COLOR = (220, 0, 0)
+TEXT_COLOR = (40, 40, 40)
 DOT_RADIUS = 10
-TARGET_FPS = 83.3
-AUDIO_FS = 50000
-CHANNELS = 8
-BLOCK_SIZE = 1024
-OUTPUT_DIR = "collected_data"
-FILENAME = "eye_tracking_data"
-GRID_COLS = 10
-GRID_ROWS = 10
-MIN_DWELL_SEC = 0.5
-MAX_DWELL_SEC = 3.5
-CALIBRATION_SECONDS = 15.0
-
-# Ensure output directory exists
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-class DataRecorder:
-    def __init__(self):
-        self.audio_queue = queue.Queue()
-        self.is_recording = False
-        self.audio_start_time = 0.0
-        self.screen_data = [] # List of (timestamp, x, y)
-
-    def audio_callback(self, indata, frames, time_info, status):
-        """Callback for sounddevice InputStream."""
-        if status:
-            print(f"Audio status: {status}")
-        if self.is_recording:
-            # Copy data to avoid buffer overwrite issues
-            self.audio_queue.put(indata.copy())
-
-    def start_recording(self):
-        self.is_recording = True
-        self.audio_start_time = time.perf_counter()
-        print("Recording started...")
-
-    def stop_recording(self):
-        self.is_recording = False
-        print("Recording stopped.")
-
-    def save_data(self, filename):
-        print("Saving data...")
-        
-        # Process Audio Data
-        audio_chunks = []
-        while not self.audio_queue.empty():
-            audio_chunks.append(self.audio_queue.get())
-        
-        if not audio_chunks:
-            print("No audio data recorded.")
-            audio_data = np.zeros((0, CHANNELS))
-        else:
-            audio_data = np.concatenate(audio_chunks, axis=0)
-
-        # Process Screen Data
-        screen_data_np = np.array(self.screen_data, dtype=np.float32)
-        
-        # Save to HDF5
-        filepath = os.path.join(OUTPUT_DIR, f"{filename}_{int(time.time())}.h5")
-        with h5py.File(filepath, 'w') as f:
-            # Create datasets
-            f.create_dataset('audio', data=audio_data, compression='gzip')
-            f.create_dataset('screen_coordinates', data=screen_data_np, compression='gzip')
-            
-            # Metadata
-            f.attrs['audio_fs'] = AUDIO_FS
-            f.attrs['fps'] = TARGET_FPS
-            f.attrs['start_time'] = self.audio_start_time
-            
-            # Description of columns for screen_data
-            f.attrs['screen_data_columns'] = "relative_time_sec, x_px, y_px"
-
-        print(f"Data saved to {filepath}")
-        print(f"Audio shape: {audio_data.shape}, Screen data shape: {screen_data_np.shape}")
+DISPLAY_FPS = 120
 
 
-def _calibration_points() -> List[np.ndarray]:
-    return [
-        np.array([DOT_RADIUS, DOT_RADIUS], dtype=float),
-        np.array([SCREEN_WIDTH - DOT_RADIUS, DOT_RADIUS], dtype=float),
-        np.array([DOT_RADIUS, SCREEN_HEIGHT - DOT_RADIUS], dtype=float),
-        np.array([SCREEN_WIDTH - DOT_RADIUS, SCREEN_HEIGHT - DOT_RADIUS], dtype=float),
-        np.array([SCREEN_WIDTH / 2.0, SCREEN_HEIGHT / 2.0], dtype=float),
-    ]
+def _next_session_index(folder: str) -> int:
+    used = []
+    for path in glob.glob(os.path.join(folder, "session_*.h5")):
+        m = re.match(r"session_(\d+)\.h5$", os.path.basename(path))
+        if m:
+            used.append(int(m.group(1)))
+    return max(used, default=0) + 1
 
 
-def _random_point_in_region(region_col: int, region_row: int) -> np.ndarray:
-    cell_w = SCREEN_WIDTH / GRID_COLS
-    cell_h = SCREEN_HEIGHT / GRID_ROWS
-    left = region_col * cell_w + DOT_RADIUS
-    right = min((region_col + 1) * cell_w - DOT_RADIUS, SCREEN_WIDTH - DOT_RADIUS)
-    top = region_row * cell_h + DOT_RADIUS
-    bottom = min((region_row + 1) * cell_h - DOT_RADIUS, SCREEN_HEIGHT - DOT_RADIUS)
-    x = np.random.uniform(left, max(left, right))
-    y = np.random.uniform(top, max(top, bottom))
-    return np.array([x, y], dtype=float)
+def _draw_text(screen, font, lines: List[str]) -> None:
+    w, h = screen.get_size()
+    y = h // 2 - len(lines) * font.get_linesize() // 2
+    for line in lines:
+        surf = font.render(line, True, TEXT_COLOR)
+        screen.blit(surf, (w // 2 - surf.get_width() // 2, y))
+        y += font.get_linesize()
 
 
-def _generate_session_targets() -> List[np.ndarray]:
-    regions = [(c, r) for r in range(GRID_ROWS) for c in range(GRID_COLS)]
-    np.random.shuffle(regions)
-    return [_random_point_in_region(c, r) for c, r in regions]
+def build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Record GazeTrak sessions (FMCW audio + instruction points).")
+    p.add_argument("--participant", required=True, help="Participant id, e.g. P01.")
+    p.add_argument("--data-dir", default="collected_data")
+    p.add_argument("--sessions", type=int, default=SESSIONS_PER_PARTICIPANT,
+                   help="Sessions to record in this run (paper: 12).")
+    p.add_argument("--screen-width-cm", type=float, default=DEFAULT_SCREEN_WIDTH_CM,
+                   help="Visible width of the display, measured.")
+    p.add_argument("--screen-height-cm", type=float, default=DEFAULT_SCREEN_HEIGHT_CM,
+                   help="Visible height of the display, measured.")
+    p.add_argument("--eye-distance-cm", type=float, default=DEFAULT_EYE_DISTANCE_CM,
+                   help="Distance from the eyes to the screen centre.")
+    p.add_argument("--tx-gain", type=float, default=0.3,
+                   help="Chirp amplitude 0-1. Turn it down if the microphones clip.")
+    p.add_argument("--no-play", action="store_true",
+                   help="Do not play chirps (your hardware generates them itself).")
+    p.add_argument("--device", default=None,
+                   help="sounddevice device name or index (see `python -m sounddevice`).")
+    p.add_argument("--windowed", action="store_true", help="800x600 window instead of fullscreen (testing only).")
+    p.add_argument("--seed", type=int, default=None)
+    return p
 
 
-def _generate_dwell_times(count: int) -> List[float]:
-    return list(np.random.uniform(MIN_DWELL_SEC, MAX_DWELL_SEC, size=count))
+def main(argv: Optional[List[str]] = None) -> None:
+    args = build_argparser().parse_args(argv)
+    cfg = FeatureConfig()
+    out_dir = os.path.join(args.data_dir, args.participant)
+    os.makedirs(out_dir, exist_ok=True)
+    session_idx = _next_session_index(out_dir)
+    last_session = session_idx + args.sessions - 1
+    rng = np.random.default_rng(args.seed)
 
-def main():
     pygame.init()
-    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-    pygame.display.set_caption("Eye Tracking Calibration Data Collection")
+    if args.windowed:
+        screen = pygame.display.set_mode((800, 600))
+    else:
+        screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+    pygame.display.set_caption("GazeTrak data collection")
+    pygame.mouse.set_visible(False)
+    width, height = screen.get_size()
+    font = pygame.font.SysFont(None, 36)
     clock = pygame.time.Clock()
+    margin = DOT_RADIUS * 2
 
-    recorder = DataRecorder()
+    audio = DuplexAudio(cfg, play=not args.no_play, gain=args.tx_gain, device=parse_device(args.device))
+    audio.start()
+    print(f"Screen {width}x{height} px = {args.screen_width_cm} x {args.screen_height_cm} cm, "
+          f"eyes at {args.eye_distance_cm} cm. Saving to {out_dir}/")
 
-    dot_pos = np.array([SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2], dtype=float)
-    phase = "idle"
-    phase_start = 0.0
-    calibration_pts = _calibration_points()
-    session_targets: List[np.ndarray] = []
-    session_dwells: List[float] = []
-    session_idx = 0
-    session_target_start = 0.0
-    
-    # Initialize Audio Stream
-    stream = sd.InputStream(
-        samplerate=AUDIO_FS,
-        channels=CHANNELS,
-        blocksize=BLOCK_SIZE,
-        callback=recorder.audio_callback
-    )
-
+    schedule: Optional[StimulusSchedule] = None
+    t_start = 0.0
+    log: List[List[float]] = []  # [clock_time, x, y, phase]
+    message = [f"Participant {args.participant}: session {session_idx} of {last_session}",
+               "Put the glasses on and sit ~60 cm from the screen.",
+               "Follow the red dot with your eyes.",
+               "Press SPACE to start, ESC to quit."]
     running = True
-    print("Press SPACE to start recording. Press ESC to quit.")
-    
-    font = pygame.font.SysFont(None, 24)
-    
-    with stream:
+
+    try:
         while running:
-            dt = clock.tick(TARGET_FPS) / 1000.0 # dt in seconds
-            
             for event in pygame.event.get():
-                if event.type == pygame.QUIT:
+                if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                     running = False
-                elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_ESCAPE:
-                        running = False
-                    elif event.key == pygame.K_SPACE:
-                        if not recorder.is_recording:
-                            recorder.start_recording()
-                            phase = "calibration"
-                            phase_start = time.perf_counter()
-                            dot_pos = calibration_pts[0].copy()
-                            session_targets = []
-                            session_dwells = []
-                            session_idx = 0
-                        else:
-                            recorder.stop_recording()
-                            recorder.save_data(FILENAME)
-                            # Reset for next recording if needed
-                            recorder.screen_data = []
-                            phase = "idle"
+                elif event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE and schedule is None:
+                    if session_idx > last_session:
+                        continue
+                    schedule = StimulusSchedule.session(width, height, margin, rng)
+                    log = []
+                    audio.begin_capture()
+                    t_start = audio.now()
+                    print(f"Session {session_idx}: recording ({schedule.duration:.0f} s)...")
 
-            now = time.perf_counter()
-
-            if recorder.is_recording and phase == "calibration":
-                elapsed = now - phase_start
-                if elapsed >= CALIBRATION_SECONDS:
-                    phase = "session"
-                    session_targets = _generate_session_targets()
-                    session_dwells = _generate_dwell_times(len(session_targets))
-                    session_idx = 0
-                    session_target_start = now
-                    dot_pos = session_targets[session_idx].copy()
-                else:
-                    seg_duration = CALIBRATION_SECONDS / len(calibration_pts)
-                    idx = min(int(elapsed / seg_duration), len(calibration_pts) - 1)
-                    dot_pos = calibration_pts[idx].copy()
-
-            elif recorder.is_recording and phase == "session":
-                if session_idx < len(session_targets):
-                    dwell_elapsed = now - session_target_start
-                    if dwell_elapsed >= session_dwells[session_idx]:
-                        session_idx += 1
-                        session_target_start = now
-                        if session_idx < len(session_targets):
-                            dot_pos = session_targets[session_idx].copy()
-
-            # Record Data
-            if recorder.is_recording and recorder.audio_start_time > 0:
-                # Time relative to audio start
-                timestamp = time.perf_counter() - recorder.audio_start_time
-                recorder.screen_data.append([timestamp, dot_pos[0], dot_pos[1]])
-
-            # Drawing
             screen.fill(BG_COLOR)
-            
-            # Draw Dot
-            pygame.draw.circle(screen, DOT_COLOR, dot_pos.astype(int), DOT_RADIUS)
-            
-            # Draw Status Text
-            if recorder.is_recording:
-                if phase == "calibration":
-                    status_text = "CALIBRATION (15s)"
+            if schedule is None:
+                _draw_text(screen, font, message)
+                pygame.display.flip()
+                clock.tick(30)
+                continue
+
+            state = schedule.at(audio.now() - t_start)
+            if state is None:
+                samples = audio.end_capture()
+                if audio.capture_t0 is None or samples.shape[0] == 0:
+                    raise RuntimeError("No audio was captured. Check the input device.")
+                targets = np.asarray(log, dtype=np.float64)
+                targets[:, 0] -= audio.capture_t0
+                path = os.path.join(out_dir, f"session_{session_idx:02d}.h5")
+                save_session(
+                    path, samples, targets, cfg,
+                    screen_px=(width, height),
+                    screen_cm=(args.screen_width_cm, args.screen_height_cm),
+                    eye_distance_cm=args.eye_distance_cm,
+                    participant=args.participant,
+                    session=session_idx,
+                    tx_played=not args.no_play,
+                    tx_gain=args.tx_gain,
+                    xruns=audio.xruns,
+                )
+                peak = float(np.abs(samples).max())
+                print(f"Saved {path}: {samples.shape[0] / cfg.fs:.1f} s of audio, "
+                      f"{len(targets)} target rows, peak level {peak:.2f}, xruns {audio.xruns}")
+                if peak >= 0.99:
+                    print("  WARNING: microphones clipped. Lower --tx-gain or the input gain.")
+                if audio.xruns:
+                    print("  WARNING: audio dropouts happened; this session may be misaligned.")
+                schedule = None
+                session_idx += 1
+                if session_idx > last_session:
+                    message = ["All sessions recorded. Press ESC to quit."]
                 else:
-                    status_text = f"SESSION TARGET {session_idx + 1}/100"
-            else:
-                status_text = "Press SPACE to start"
-            text_surf = font.render(status_text, True, (255, 255, 255))
-            screen.blit(text_surf, (10, 10))
+                    message = [f"Session {session_idx - 1} saved.",
+                               "Take the glasses off, put them on the table, then put them back on.",
+                               f"Press SPACE for session {session_idx} of {last_session}, ESC to quit."]
+                continue
 
+            x, y, phase = state
+            pygame.draw.circle(screen, DOT_COLOR, (int(round(x)), int(round(y))), DOT_RADIUS)
             pygame.display.flip()
+            log.append([audio.now(), x, y, phase])
+            clock.tick(DISPLAY_FPS)
+    finally:
+        if schedule is not None:
+            audio.end_capture()
+            print(f"Session {session_idx} was not finished and has been discarded.")
+        audio.stop()
+        pygame.quit()
 
-    if recorder.is_recording or recorder.screen_data:
-        recorder.save_data(FILENAME + "_autosave") # distinct from manual save
-    pygame.quit()
 
 if __name__ == "__main__":
     main()

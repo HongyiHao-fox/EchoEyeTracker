@@ -54,3 +54,9 @@ tmp/
 .pyright/
 
 *.spec
+
+# Recorded sessions and trained models (large files)
+collected_data/
+checkpoints/
+*.h5
+*.pt
